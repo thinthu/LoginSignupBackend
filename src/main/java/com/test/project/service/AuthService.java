@@ -1,9 +1,9 @@
 package com.test.project.service;
 
+import java.security.SecureRandom;
 import java.time.*;
 import java.time.temporal.ChronoUnit;
 import java.util.Optional;
-import java.util.UUID;
 import java.util.regex.Pattern;
 
 import org.springframework.beans.factory.annotation.Value;
@@ -34,11 +34,14 @@ public class AuthService {
             "^(?=.*[a-z])(?=.*[A-Z])(?=.*\\d)(?=.*[^\\w\\s]).{8,}$"
     );
 
-    @Value("${app.frontend.reset-url:http://localhost:3000/reset-password?token=}")
-    private String frontendResetUrl;
-
+    // from spring.mail.username
     @Value("${spring.mail.username:}")
-    private String mailFrom; // used for message.setFrom
+    private String mailFrom;
+
+    // OTP config
+    private static final int OTP_LENGTH = 5; // 5 numbers or letters
+    private static final String OTP_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    private static final SecureRandom RNG = new SecureRandom();
 
     public AuthService(UserRepo userRepo,
                        PasswordEncoder passwordEncoder,
@@ -56,6 +59,14 @@ public class AuthService {
     private boolean isBlank(String s) { return !StringUtils.hasText(s); }
     private boolean isStrongPassword(String raw) { return raw != null && PASSWORD_POLICY.matcher(raw).matches(); }
     private boolean isEmailFormat(String email) { return email != null && email.matches("^[A-Za-z0-9+_.-]+@[A-Za-z0-9.-]+$"); }
+
+    private String generateOtp() {
+        StringBuilder sb = new StringBuilder(OTP_LENGTH);
+        for (int i = 0; i < OTP_LENGTH; i++) {
+            sb.append(OTP_ALPHABET.charAt(RNG.nextInt(OTP_ALPHABET.length())));
+        }
+        return sb.toString(); // uppercase alphanumeric
+    }
 
     public AuthResponse signup(AuthRequest request) {
         String email = normEmail(request.getEmail());
@@ -114,6 +125,10 @@ public class AuthService {
         return new AuthResponse(user.getId(), "Login successful", user.getCoins());
     }
 
+    /**
+     * Sends a 5-char OTP to the user's email. Stores it in PasswordResetToken.token,
+     * expires in 30 minutes, not used.
+     */
     public AuthResponse forgotPassword(String emailRaw) {
         String email = normEmail(emailRaw);
         if (isBlank(email) || !isEmailFormat(email)) {
@@ -123,68 +138,70 @@ public class AuthService {
         Optional<User> userOpt = userRepo.findByEmail(email);
         if (userOpt.isEmpty()) {
             // Don't reveal existence
-            return new AuthResponse("If this email exists in our system, a reset link has been sent", 0);
+            return new AuthResponse("If this email exists in our system, an OTP has been sent", 0);
         }
 
         User user = userOpt.get();
-        String token = UUID.randomUUID().toString();
+
+        // Create OTP (5 alphanumeric, uppercase)
+        String otp = generateOtp();
+
+        // Save token entity (reuse table)
         PasswordResetToken prt = new PasswordResetToken();
-        prt.setToken(token);
+        prt.setToken(otp); // store OTP
         prt.setUser(user);
         prt.setExpiresAt(Instant.now().plus(30, ChronoUnit.MINUTES));
+        prt.setUsed(false);
         passwordResetTokenRepo.save(prt);
 
         try {
             SimpleMailMessage message = new SimpleMailMessage();
-            // Use configured Gmail as From
-            String fromAddress = StringUtils.hasText(mailFrom) ? ("MOSSAE'A <" + mailFrom + ">") : "MOSSAE'A <no-reply@mossea.local>";
-            message.setFrom(fromAddress);
+            message.setFrom(mailFrom); // raw email address
             message.setTo(email);
-            message.setSubject("Password Reset Request - MOSSAE'A");
+            message.setSubject("Your MOSSAE'A Password Reset OTP");
             message.setText(
-                    "You requested a password reset for your MOSSAE'A account.\n\n" +
-                            "Click the link below to reset your password:\n\n" +
-                            frontendResetUrl + token + "\n\n" +
-                            "This link will expire in 30 minutes.\n\n" +
-                            "If you didn't request this reset, please ignore this email.\n\n" +
-                            "Thank you,\n" +
-                            "The MOSSAE'A Team"
+                    "We received a request to reset your MOSSAE'A password.\n\n" +
+                            "Your OTP code is: " + otp + "\n\n" +
+                            "This code expires in 30 minutes.\n\n" +
+                            "If you didn't request this, you can ignore this email.\n\n" +
+                            "— MOSSAE'A Team"
             );
 
             emailSender.send(message);
-            System.out.println("Password reset email sent to: " + email);
-            return new AuthResponse("Password reset link sent to your email", 0);
+            System.out.println("OTP sent to " + email + " | OTP: " + otp);
+            return new AuthResponse("If this email exists in our system, an OTP has been sent", 0);
         } catch (Exception e) {
-            // Log full detail for debugging
-            System.err.println("Failed to send email to: " + email);
+            System.err.println("Failed to send OTP to: " + email);
             e.printStackTrace();
-
-            // For testing you can uncomment to surface the error:
-            // return new AuthResponse("Email send failed: " + e.getMessage(), 0);
-
-            return new AuthResponse("If this email exists in our system, a reset link has been sent", 0);
+            return new AuthResponse("If this email exists in our system, an OTP has been sent", 0);
         }
     }
 
+    /**
+     * Resets password with OTP.
+     */
     public AuthResponse resetPassword(ResetPasswordRequest req) {
-        String token = norm(req.getToken());
+        String otpRaw = norm(req.getToken());
         String newPassword = norm(req.getNewPassword());
 
-        if (isBlank(token) || isBlank(newPassword)) {
-            return new AuthResponse("Token and new password are required", 0);
+        if (isBlank(otpRaw) || isBlank(newPassword)) {
+            return new AuthResponse("OTP and new password are required", 0);
         }
         if (!isStrongPassword(newPassword)) {
             return new AuthResponse("Password must include uppercase, lowercase, digit, special and be at least 8 characters", 0);
         }
 
-        Optional<PasswordResetToken> tokenOpt = passwordResetTokenRepo.findByToken(token);
+        // Normalize OTP to uppercase to be case-insensitive
+        String otp = otpRaw.toUpperCase();
+
+        Optional<PasswordResetToken> tokenOpt = passwordResetTokenRepo.findByToken(otp);
         if (tokenOpt.isEmpty()) {
-            return new AuthResponse("Invalid or expired token", 0);
+            return new AuthResponse("Invalid or expired OTP", 0);
         }
 
         PasswordResetToken prt = tokenOpt.get();
         if (prt.isUsed() || prt.getExpiresAt().isBefore(Instant.now())) {
-            return new AuthResponse("Invalid or expired token", 0);
+            return new AuthResponse("Invalid or expired OTP", 0);
         }
 
         User user = prt.getUser();
